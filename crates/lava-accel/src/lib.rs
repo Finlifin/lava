@@ -1316,46 +1316,7 @@ enum DiffOp {
     Insert,
 }
 
-pub fn diff_line_hunks(old_lines: &[String], new_lines: &[String]) -> Vec<DiffHunk> {
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    if prefix == old_lines.len() && prefix == new_lines.len() {
-        return Vec::new();
-    }
-
-    let mut old_end = old_lines.len();
-    let mut new_end = new_lines.len();
-    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
-        old_end -= 1;
-        new_end -= 1;
-    }
-
-    let a = &old_lines[prefix..old_end];
-    let b = &new_lines[prefix..new_end];
-
-    // If the middle changed window is very large, emit a single coalesced hunk cleanly in O(1).
-    if a.len().saturating_mul(b.len()) > 400_000 {
-        let kind = if a.is_empty() {
-            "add"
-        } else if b.is_empty() {
-            "delete"
-        } else {
-            "change"
-        };
-        return vec![DiffHunk {
-            old_start: prefix,
-            old_count: a.len(),
-            new_start: prefix,
-            new_count: b.len(),
-            kind: kind.to_string(),
-        }];
-    }
-
+fn diff_ops_dp(a: &[String], b: &[String], ops: &mut Vec<DiffOp>) {
     let m = a.len();
     let n = b.len();
     let cols = n + 1;
@@ -1369,8 +1330,6 @@ pub fn diff_line_hunks(old_lines: &[String], new_lines: &[String]) -> Vec<DiffHu
             };
         }
     }
-
-    let mut ops = Vec::with_capacity(m + n);
     let (mut i, mut j) = (0usize, 0usize);
     while i < m && j < n {
         if a[i] == b[j] {
@@ -1393,6 +1352,130 @@ pub fn diff_line_hunks(old_lines: &[String], new_lines: &[String]) -> Vec<DiffHu
         ops.push(DiffOp::Insert);
         j += 1;
     }
+}
+
+fn find_unique_lis_anchors(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
+    #[derive(Clone, Copy)]
+    enum Occ {
+        One(usize),
+        Many,
+    }
+    let mut map_a: HashMap<&str, Occ> = HashMap::with_capacity(a.len());
+    for (idx, line) in a.iter().enumerate() {
+        map_a
+            .entry(line.as_str())
+            .and_modify(|e| *e = Occ::Many)
+            .or_insert(Occ::One(idx));
+    }
+    let mut map_b: HashMap<&str, Occ> = HashMap::with_capacity(b.len());
+    for (idx, line) in b.iter().enumerate() {
+        if matches!(map_a.get(line.as_str()), Some(Occ::One(_))) {
+            map_b
+                .entry(line.as_str())
+                .and_modify(|e| *e = Occ::Many)
+                .or_insert(Occ::One(idx));
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (idx_a, line) in a.iter().enumerate() {
+        if let Some(Occ::One(idx_b)) = map_b.get(line.as_str()) {
+            pairs.push((idx_a, *idx_b));
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+
+    // Patience LIS on `idx_b` (since `idx_a` is strictly increasing)
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+    for (pi, &(_, ib)) in pairs.iter().enumerate() {
+        let pos = tails.partition_point(|&ti| pairs[ti].1 < ib);
+        if pos > 0 {
+            prev[pi] = Some(tails[pos - 1]);
+        }
+        if pos == tails.len() {
+            tails.push(pi);
+        } else {
+            tails[pos] = pi;
+        }
+    }
+    let mut anchors = Vec::with_capacity(tails.len());
+    let mut cur = tails.last().copied();
+    while let Some(pi) = cur {
+        anchors.push(pairs[pi]);
+        cur = prev[pi];
+    }
+    anchors.reverse();
+    anchors
+}
+
+fn diff_ops_recursive(a: &[String], b: &[String], ops: &mut Vec<DiffOp>) {
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        ops.push(DiffOp::Equal);
+        prefix += 1;
+    }
+    let mut a_end = a.len();
+    let mut b_end = b.len();
+    while a_end > prefix && b_end > prefix && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1;
+        b_end -= 1;
+    }
+    let suffix_len = a.len() - a_end;
+    let mid_a = &a[prefix..a_end];
+    let mid_b = &b[prefix..b_end];
+
+    if mid_a.is_empty() {
+        ops.resize(ops.len() + mid_b.len(), DiffOp::Insert);
+    } else if mid_b.is_empty() {
+        ops.resize(ops.len() + mid_a.len(), DiffOp::Delete);
+    } else if mid_a.len().saturating_mul(mid_b.len()) <= 400_000 {
+        diff_ops_dp(mid_a, mid_b, ops);
+    } else {
+        let anchors = find_unique_lis_anchors(mid_a, mid_b);
+        if anchors.is_empty() {
+            ops.resize(ops.len() + mid_a.len(), DiffOp::Delete);
+            ops.resize(ops.len() + mid_b.len(), DiffOp::Insert);
+        } else {
+            let mut prev_a = 0usize;
+            let mut prev_b = 0usize;
+            for (anc_a, anc_b) in anchors {
+                diff_ops_recursive(&mid_a[prev_a..anc_a], &mid_b[prev_b..anc_b], ops);
+                ops.push(DiffOp::Equal);
+                prev_a = anc_a + 1;
+                prev_b = anc_b + 1;
+            }
+            diff_ops_recursive(&mid_a[prev_a..], &mid_b[prev_b..], ops);
+        }
+    }
+
+    ops.resize(ops.len() + suffix_len, DiffOp::Equal);
+}
+
+pub fn diff_line_hunks(old_lines: &[String], new_lines: &[String]) -> Vec<DiffHunk> {
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    if prefix == old_lines.len() && prefix == new_lines.len() {
+        return Vec::new();
+    }
+
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let a = &old_lines[prefix..old_end];
+    let b = &new_lines[prefix..new_end];
+    let mut ops = Vec::with_capacity(a.len() + b.len());
+    diff_ops_recursive(a, b, &mut ops);
 
     let mut hunks = Vec::new();
     let mut oi = prefix;
@@ -3314,6 +3397,22 @@ mod tests {
         assert_eq!(hunks[0].new_start, 1);
         assert_eq!(hunks[1].kind, "add");
         assert_eq!(hunks[1].new_start, 3);
+    }
+
+    #[test]
+    fn diff_hunks_splits_large_files_with_distant_edits() {
+        let old: Vec<String> = (0..2000).map(|i| format!("line_{i}")).collect();
+        let mut new = old.clone();
+        new[10] = "line_10_edited".to_string();
+        new[1900] = "line_1900_edited".to_string();
+        let hunks = diff_line_hunks(&old, &new);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].old_start, 10);
+        assert_eq!(hunks[0].old_count, 1);
+        assert_eq!(hunks[0].new_count, 1);
+        assert_eq!(hunks[1].old_start, 1900);
+        assert_eq!(hunks[1].old_count, 1);
+        assert_eq!(hunks[1].new_count, 1);
     }
 
     #[test]

@@ -37,8 +37,8 @@ use @lava_remote.{
     remote_ui_async_enabled, remote_write_lines, ssh_uri_basename
 }
 use @ext_document.{
-    Buffer, BufferId, BufferKind, EditorWorld, Pos, RegisterValue, detect_major_mode,
-    ext_document_id, require_editor_world
+    Buffer, BufferId, BufferKind, BufferLifetime, EditorWorld, Pos, RegisterValue,
+    detect_major_mode, ext_document_id, require_editor_world
 }
 use @ext_window.{
     LayoutNode, SplitAxis, WinId, WindowManager, WindowPane, ext_window_id, require_window_manager
@@ -945,6 +945,7 @@ fn ensure_dirvish_buffer(
         )
         b.read_only = true
         b.modified = false
+        b.lifetime = BufferLifetime.kill_on_quit
         return b
     }
     existing.kind = kind
@@ -952,6 +953,7 @@ fn ensure_dirvish_buffer(
     existing.file_path = dir_path
     existing.read_only = true
     existing.modified = false
+    existing.lifetime = BufferLifetime.kill_on_quit
     existing
 }
 
@@ -3951,7 +3953,21 @@ fn cmd_dirvish_quit(kernel: SystemKernel, _args: List) -> #InteractiveEffects !S
     ap.buffer_id = restored_id
     ap.cursor = world.active_buffer().point
     wm.sync_from_world(world)
+
+    let kill_names = [DIRVISH_BUF_NAME, DIRVISH_PARENT_BUF_NAME, DIRVISH_PREVIEW_BUF_NAME]
+    for ki in 0..kill_names.len() {
+        let kn = kill_names.get(ki.as(usize)).as(String)
+        let kb_opt = world.find_buffer_by_name(kn)
+        if kb_opt != null {
+            let kbid = kb_opt.as(Buffer).id
+            if kbid != world.active_buffer_id {
+                let _ = world.kill_buffer(kbid, force = true) ! { _ => restored_id }
+            }
+        }
+    }
+
     ensure_vim_normal(kernel, world)
+    kernel.emit_hook("buffer-switched", restored_id)
     status_emit("Restored buffer " ++ world.active_buffer().name)#
     ()
 }

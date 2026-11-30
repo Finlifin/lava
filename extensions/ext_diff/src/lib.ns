@@ -1565,6 +1565,10 @@ fn cmd_jump_hunk(kernel: SystemKernel, forward: bool) -> #InteractiveEffects !St
     let dest_row = if session.layout == "unified" { chosen.unified_row } else { chosen.sbs_row }
     let wm_opt = optional_wm(kernel)
     position_diff_cursor_at_row(world, wm_opt, session, dest_row)
+    if wm_opt != null {
+        wm_opt.as(WindowManager).scroll_cursor_center(world)
+        sync_diff_split_panes(world, wm_opt, session)
+    }
     status_emit(
         "Diff hunk " ++ (target_idx + 1).to_string() ++ "/" ++ total.to_string()
         ++ " (" ++ chosen.hunk.kind ++ ")"

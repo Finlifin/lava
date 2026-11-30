@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use lava_proto::{EventQueue, FrameSlot, MouseAction, PointerStyle, UiEvent};
-use libc::{c_double, c_int, c_uint, c_void};
+use lava_proto::{DrawCmd, EventQueue, FrameSlot, MouseAction, PointerStyle, UiEvent};
+use libc::{c_char, c_double, c_int, c_uint, c_void};
 
 use crate::anim::{AnimController, ScrollDeltaAccumulator, SnapshotTarget};
 use crate::ffi::{
     self, G_PRIORITY_DEFAULT, G_PRIORITY_DEFAULT_IDLE, G_SOURCE_CONTINUE, G_SOURCE_REMOVE,
     GClosure, GObject, GObjectClass, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES, GType, GTypeQuery,
-    GdkFrameClock, GtkDrawingArea, GtkDrawingAreaClass, GtkEventController, GtkGesture,
-    GtkGestureSingle, GtkSnapshot, GtkWidget, GtkWidgetClass, GtkWindow,
+    GdkFrameClock, GdkRectangle, GtkDrawingArea, GtkDrawingAreaClass, GtkEventController,
+    GtkGesture, GtkGestureSingle, GtkIMContext, GtkSnapshot, GtkWidget, GtkWidgetClass, GtkWindow,
 };
 use crate::keymap::{translate_gdk_key, translate_modifiers};
 
@@ -139,6 +139,7 @@ struct UiSharedState {
     epoch: Instant,
     window_addr: usize,
     drawing_area_addr: usize,
+    im_context_addr: usize,
     applied_meta: Mutex<(String, PointerStyle, bool)>,
     pointer_pos: Mutex<(f64, f64)>,
     scroll_accum: Mutex<ScrollDeltaAccumulator>,
@@ -254,6 +255,21 @@ impl UiSharedState {
 
         // SAFETY: `drawing_area` is a live `GtkWidget` accessed on the GTK main thread.
         unsafe {
+            let im = self.im_context_addr as *mut GtkIMContext;
+            if !im.is_null() {
+                for cmd in frame.commands.iter().rev() {
+                    if let DrawCmd::CursorCaret { x, y, w, h, .. } = cmd {
+                        let rect = GdkRectangle {
+                            x: x.round() as c_int,
+                            y: y.round() as c_int,
+                            width: w.max(2.0).round() as c_int,
+                            height: h.max(16.0).round() as c_int,
+                        };
+                        ffi::gtk_im_context_set_cursor_location(im, &rect);
+                        break;
+                    }
+                }
+            }
             ffi::gtk_widget_queue_draw(drawing_area);
         }
     }
@@ -635,6 +651,41 @@ unsafe extern "C" fn on_drawing_area_resize(
     });
 }
 
+unsafe extern "C" fn on_im_commit(
+    _im_context: *mut GtkIMContext,
+    text: *const c_char,
+    user_data: *mut c_void,
+) {
+    if text.is_null() || user_data.is_null() {
+        return;
+    }
+    // SAFETY: `user_data` is a valid `UiSharedState` pointer managed by the signal closure, and
+    // `text` is a NUL-terminated UTF-8 C string provided by GTK's `commit` signal.
+    let (state, committed) = unsafe {
+        let st = &*(user_data.cast::<UiSharedState>());
+        let Ok(s) = CStr::from_ptr(text).to_str() else {
+            return;
+        };
+        (st, s)
+    };
+    for ch in committed.chars() {
+        if ch == '\n' || ch == '\r' {
+            state.event_queue.push(UiEvent::Key {
+                key: "Return".to_string(),
+                modifiers: 0,
+                text: None,
+            });
+        } else if !ch.is_control() {
+            let s = ch.to_string();
+            state.event_queue.push(UiEvent::Key {
+                key: s.clone(),
+                modifiers: 0,
+                text: Some(s),
+            });
+        }
+    }
+}
+
 unsafe extern "C" fn on_key_pressed(
     _controller: *mut GtkEventController,
     keyval: c_uint,
@@ -817,6 +868,13 @@ unsafe extern "C" fn on_focus_enter(_controller: *mut GtkEventController, user_d
     if !user_data.is_null() {
         // SAFETY: `user_data` is a valid `UiSharedState` pointer managed by the signal closure.
         let state = unsafe { &*(user_data.cast::<UiSharedState>()) };
+        let im = state.im_context_addr as *mut GtkIMContext;
+        if !im.is_null() {
+            // SAFETY: `im` is a live `GtkIMContext` accessed on the GTK main thread.
+            unsafe {
+                ffi::gtk_im_context_focus_in(im);
+            }
+        }
         state.event_queue.push(UiEvent::Focus { focused: true });
     }
 }
@@ -825,6 +883,13 @@ unsafe extern "C" fn on_focus_leave(_controller: *mut GtkEventController, user_d
     if !user_data.is_null() {
         // SAFETY: `user_data` is a valid `UiSharedState` pointer managed by the signal closure.
         let state = unsafe { &*(user_data.cast::<UiSharedState>()) };
+        let im = state.im_context_addr as *mut GtkIMContext;
+        if !im.is_null() {
+            // SAFETY: `im` is a live `GtkIMContext` accessed on the GTK main thread.
+            unsafe {
+                ffi::gtk_im_context_focus_out(im);
+            }
+        }
         state.event_queue.push(UiEvent::Focus { focused: false });
     }
 }
@@ -947,6 +1012,9 @@ pub fn run_gtk_app_with_final_size(
         );
     }
 
+    // SAFETY: `gtk_im_multicontext_new` creates a GTK4 multi-backend IME context on the UI thread.
+    let im_context = unsafe { ffi::gtk_im_multicontext_new() };
+
     let state = Arc::new(UiSharedState {
         frame_slot: Arc::clone(&frame_slot),
         event_queue: Arc::clone(&event_queue),
@@ -955,6 +1023,7 @@ pub fn run_gtk_app_with_final_size(
         epoch: Instant::now(),
         window_addr: window as usize,
         drawing_area_addr: drawing_area as usize,
+        im_context_addr: im_context as usize,
         applied_meta: Mutex::new((init_title, init_pointer, init_decorated)),
         pointer_pos: Mutex::new((0.0, 0.0)),
         scroll_accum: Mutex::new(ScrollDeltaAccumulator::new()),
@@ -991,9 +1060,22 @@ pub fn run_gtk_app_with_final_size(
         >(on_window_close_request);
         connect_signal(window.cast(), c"close-request", Some(close_cb), &state);
 
+        // Attach IME context to `drawing_area` so Wayland/X11 input methods (fcitx5/ibus) can activate.
+        if !im_context.is_null() {
+            ffi::gtk_im_context_set_client_widget(im_context, drawing_area);
+            let commit_cb = transmute::<
+                unsafe extern "C" fn(*mut GtkIMContext, *const c_char, *mut c_void),
+                unsafe extern "C" fn(),
+            >(on_im_commit);
+            connect_signal(im_context.cast(), c"commit", Some(commit_cb), &state);
+        }
+
         // Key controller (attached to window so keys arrive regardless of child focus races).
         let key_ctrl = ffi::gtk_event_controller_key_new();
         if !key_ctrl.is_null() {
+            if !im_context.is_null() {
+                ffi::gtk_event_controller_key_set_im_context(key_ctrl, im_context);
+            }
             let key_cb = transmute::<
                 unsafe extern "C" fn(
                     *mut GtkEventController,
@@ -1075,6 +1157,9 @@ pub fn run_gtk_app_with_final_size(
         ffi::gtk_window_set_child(window, drawing_area);
         ffi::gtk_window_present(window);
         ffi::gtk_widget_grab_focus(drawing_area);
+        if !im_context.is_null() {
+            ffi::gtk_im_context_focus_in(im_context);
+        }
     }
 
     // Register cross-thread frame commit waker and kick one initial sync in case a frame arrived.
@@ -1128,6 +1213,10 @@ pub fn run_gtk_app_with_final_size(
     // SAFETY: `window` was kept alive throughout the loop (close-request returned `GDK_EVENT_STOP`)
     // and `state.alive` is now `false` so no idle callback will touch `window` or `drawing_area`.
     unsafe {
+        if !im_context.is_null() {
+            ffi::gtk_im_context_set_client_widget(im_context, ptr::null_mut());
+            ffi::g_object_unref(im_context.cast::<c_void>());
+        }
         ffi::gtk_window_destroy(window);
         for _ in 0..32 {
             if ffi::g_main_context_iteration(main_ctx, 0) == 0 {

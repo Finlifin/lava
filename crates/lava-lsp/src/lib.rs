@@ -108,6 +108,13 @@ pub enum LspEvent {
         req_id: i64,
         items: Vec<LspCompletionItem>,
     },
+    CompletionResolved {
+        req_id: i64,
+        label: String,
+        kind: String,
+        detail: String,
+        documentation: String,
+    },
     SignatureHelp {
         req_id: i64,
         label: String,
@@ -816,6 +823,56 @@ fn slice_utf16_range(text: &str, start_u16: usize, end_u16: usize) -> String {
     }
 }
 
+fn decode_single_completion_item(item: &JsonValue) -> Option<LspCompletionItem> {
+    let label = item.get_str("label")?;
+    let insert_text = item
+        .get("textEdit")
+        .and_then(|te| te.get_str("newText"))
+        .or_else(|| item.get_str("insertText"))
+        .unwrap_or(label)
+        .to_string();
+    let kind = completion_kind_name(item.get_i64("kind").unwrap_or(1)).to_string();
+    let raw_detail = item.get_str("detail").unwrap_or("").trim();
+    let ld_detail = item
+        .get("labelDetails")
+        .and_then(|ld| ld.get_str("detail"))
+        .unwrap_or("")
+        .trim();
+    let ld_desc = item
+        .get("labelDetails")
+        .and_then(|ld| ld.get_str("description"))
+        .unwrap_or("")
+        .trim();
+    let detail = match (
+        !ld_detail.is_empty(),
+        !raw_detail.is_empty(),
+        !ld_desc.is_empty(),
+    ) {
+        (true, true, _) if !raw_detail.contains(ld_detail) => {
+            format!("{ld_detail}  {raw_detail}")
+        }
+        (true, false, true) => format!("{ld_detail}  {ld_desc}"),
+        (true, false, false) => ld_detail.to_string(),
+        (_, true, true) if !raw_detail.contains(ld_desc) => {
+            format!("{raw_detail}  ({ld_desc})")
+        }
+        (_, true, _) => raw_detail.to_string(),
+        (false, false, true) => ld_desc.to_string(),
+        _ => String::new(),
+    };
+    let mut doc_parts = Vec::new();
+    if let Some(doc_val) = item.get("documentation") {
+        extract_marked_string(doc_val, &mut doc_parts);
+    }
+    Some(LspCompletionItem {
+        label: label.to_string(),
+        insert_text,
+        kind,
+        detail,
+        documentation: doc_parts.join("\n\n"),
+    })
+}
+
 fn decode_completions(req_id: i64, result: &JsonValue) -> LspEvent {
     let raw_list = match result {
         JsonValue::Array(arr) => Some(arr.as_slice()),
@@ -825,58 +882,32 @@ fn decode_completions(req_id: i64, result: &JsonValue) -> LspEvent {
     let mut items = Vec::new();
     if let Some(arr) = raw_list {
         for item in arr.iter().take(120) {
-            let Some(label) = item.get_str("label") else {
-                continue;
-            };
-            let insert_text = item
-                .get("textEdit")
-                .and_then(|te| te.get_str("newText"))
-                .or_else(|| item.get_str("insertText"))
-                .unwrap_or(label)
-                .to_string();
-            let kind = completion_kind_name(item.get_i64("kind").unwrap_or(1)).to_string();
-            let raw_detail = item.get_str("detail").unwrap_or("").trim();
-            let ld_detail = item
-                .get("labelDetails")
-                .and_then(|ld| ld.get_str("detail"))
-                .unwrap_or("")
-                .trim();
-            let ld_desc = item
-                .get("labelDetails")
-                .and_then(|ld| ld.get_str("description"))
-                .unwrap_or("")
-                .trim();
-            let detail = match (
-                !ld_detail.is_empty(),
-                !raw_detail.is_empty(),
-                !ld_desc.is_empty(),
-            ) {
-                (true, true, _) if !raw_detail.contains(ld_detail) => {
-                    format!("{ld_detail}  {raw_detail}")
-                }
-                (true, false, true) => format!("{ld_detail}  {ld_desc}"),
-                (true, false, false) => ld_detail.to_string(),
-                (_, true, true) if !raw_detail.contains(ld_desc) => {
-                    format!("{raw_detail}  ({ld_desc})")
-                }
-                (_, true, _) => raw_detail.to_string(),
-                (false, false, true) => ld_desc.to_string(),
-                _ => String::new(),
-            };
-            let mut doc_parts = Vec::new();
-            if let Some(doc_val) = item.get("documentation") {
-                extract_marked_string(doc_val, &mut doc_parts);
+            if let Some(parsed) = decode_single_completion_item(item) {
+                items.push(parsed);
             }
-            items.push(LspCompletionItem {
-                label: label.to_string(),
-                insert_text,
-                kind,
-                detail,
-                documentation: doc_parts.join("\n\n"),
-            });
         }
     }
     LspEvent::Completions { req_id, items }
+}
+
+fn decode_completion_resolved(req_id: i64, result: &JsonValue) -> LspEvent {
+    if let Some(parsed) = decode_single_completion_item(result) {
+        LspEvent::CompletionResolved {
+            req_id,
+            label: parsed.label,
+            kind: parsed.kind,
+            detail: parsed.detail,
+            documentation: parsed.documentation,
+        }
+    } else {
+        LspEvent::CompletionResolved {
+            req_id,
+            label: String::new(),
+            kind: String::new(),
+            detail: String::new(),
+            documentation: String::new(),
+        }
+    }
 }
 
 fn decode_signature_help(req_id: i64, result: &JsonValue) -> LspEvent {
@@ -1046,6 +1077,7 @@ struct SessionShared {
     server_version: Mutex<String>,
     capabilities: Mutex<String>,
     pending_methods: Mutex<HashMap<i64, (String, String)>>,
+    pending_resolve_items: Mutex<HashMap<String, JsonValue>>,
     pre_init_queue: Mutex<Vec<Vec<u8>>>,
     events: Mutex<VecDeque<LspEvent>>,
 }
@@ -1174,6 +1206,7 @@ impl LspManager {
             server_version: Mutex::new(String::new()),
             capabilities: Mutex::new(String::new()),
             pending_methods: Mutex::new(HashMap::new()),
+            pending_resolve_items: Mutex::new(HashMap::new()),
             pre_init_queue: Mutex::new(Vec::new()),
             events: Mutex::new(VecDeque::new()),
         });
@@ -1366,6 +1399,7 @@ impl LspManager {
             server_version: Mutex::new(String::new()),
             capabilities: Mutex::new(String::new()),
             pending_methods: Mutex::new(HashMap::new()),
+            pending_resolve_items: Mutex::new(HashMap::new()),
             pre_init_queue: Mutex::new(Vec::new()),
             events: Mutex::new(VecDeque::new()),
         });
@@ -1654,6 +1688,20 @@ impl LspManager {
                 "textDocument/completion",
                 JsonValue::obj([("textDocument", td), ("position", pos)]),
             ),
+            "completionResolve" => {
+                let raw_item = sess
+                    .shared
+                    .pending_resolve_items
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.get(extra).cloned().or_else(|| {
+                            extra.split('\t').next().and_then(|lbl| g.get(lbl).cloned())
+                        })
+                    })
+                    .ok_or_else(|| format!("no pending completion item for '{extra}'"))?;
+                ("completionItem/resolve", raw_item)
+            }
             "signatureHelp" => (
                 "textDocument/signatureHelp",
                 JsonValue::obj([("textDocument", td), ("position", pos)]),
@@ -1933,7 +1981,27 @@ fn handle_incoming_rpc(msg: &JsonValue, shared: &Arc<SessionShared>, tx: &mpsc::
         "textDocument/typeDefinition" => Some(decode_locations(req_id, "typeDefinition", result)),
         "textDocument/references" => Some(decode_locations(req_id, "references", result)),
         "textDocument/documentSymbol" => Some(decode_symbols(req_id, result)),
-        "textDocument/completion" => Some(decode_completions(req_id, result)),
+        "textDocument/completion" => {
+            if let Ok(mut cache) = shared.pending_resolve_items.lock() {
+                cache.clear();
+                let raw_list = match result {
+                    JsonValue::Array(arr) => Some(arr.as_slice()),
+                    JsonValue::Object(_) => result.get("items").and_then(JsonValue::as_array),
+                    _ => None,
+                };
+                if let Some(arr) = raw_list {
+                    for item in arr.iter().take(120) {
+                        if let Some(lbl) = item.get_str("label") {
+                            let kname = completion_kind_name(item.get_i64("kind").unwrap_or(1));
+                            cache.insert(format!("{lbl}\t{kname}"), item.clone());
+                            cache.entry(lbl.to_string()).or_insert_with(|| item.clone());
+                        }
+                    }
+                }
+            }
+            Some(decode_completions(req_id, result))
+        }
+        "completionItem/resolve" => Some(decode_completion_resolved(req_id, result)),
         "textDocument/signatureHelp" => Some(decode_signature_help(req_id, result)),
         "textDocument/rename" => {
             let edits = collect_workspace_edit_items(result);

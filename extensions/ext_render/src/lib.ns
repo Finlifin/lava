@@ -6071,6 +6071,62 @@ fn find_active_param_span_in_sig(sig_label: String, active_param_text: String) -
     (-1, -1)
 }
 
+fn wrap_popup_lines(text: String, max_cols: i64, max_lines: i64) -> List {
+    let out = List()
+    let cap_cols = if max_cols > 12 { max_cols } else { 12 }
+    let raw_lines = text.replace("\r\n", "\n").split("\n")
+    for li in 0..raw_lines.len() {
+        var rem = raw_lines.get(li.as(usize)).as(String).trim_end()
+        if rem == "" and raw_lines.len() == 1 {
+            continue
+        }
+        if rem == "" {
+            if out.len() < max_lines {
+                out.push("")
+            }
+            continue
+        }
+        while rem != "" {
+            if out.len() >= max_lines {
+                if not out.is_empty() {
+                    let last_i = out.len() - 1
+                    let prev = out.get(last_i.as(usize)).as(String)
+                    out.set(last_i.as(usize), clip_str(prev, cap_cols - 1) ++ "…")
+                }
+                return out
+            }
+            if str_display_width(rem) <= cap_cols {
+                out.push(rem)
+                break
+            }
+            var cut: i64 = 0
+            var w: i64 = 0
+            var last_break: i64 = -1
+            let n = rem.char_len()
+            while cut < n {
+                let ch = rem.slice(cut, cut + 1)
+                let cw = char_display_width(ch)
+                if w + cw > cap_cols {
+                    break
+                }
+                w += cw
+                cut += 1
+                if ch == "," or ch == " " or ch == "(" or ch == ")" or ch == ";" or ch == ":" {
+                    last_break = cut
+                }
+            }
+            if cut == 0 {
+                cut = 1
+            } else if last_break > cap_cols / 3 {
+                cut = last_break
+            }
+            out.push(rem.slice(0, cut).trim_end())
+            rem = rem.slice(cut, n).trim_start()
+        }
+    }
+    out
+}
+
 fn render_signature_help_popup(
     cmds: List,
     world: EditorWorld,
@@ -6093,12 +6149,26 @@ fn render_signature_help_popup(
     let gutter_w = compute_gutter_width(buf, world.options, wm.metrics)
 
     let has_doc = sh.doc_summary.trim() != ""
-    let rows_needed = if has_doc { 2 } else { 1 }
     let max_win_cols = (((win_w - 20.0) / cell_w).floor().as(i64))
-    let max_sig_cols = if max_win_cols > 88 { 88 } else if max_win_cols > 24 { max_win_cols } else { 24 }
-    let lbl_w = str_display_width(sh.label)
-    let doc_w_cells = if has_doc { str_display_width(sh.doc_summary) } else { 0 }
-    let content_cols = if lbl_w > doc_w_cells { lbl_w } else { doc_w_cells }
+    let max_sig_cols = if max_win_cols > 96 { 96 } else if max_win_cols > 28 { max_win_cols } else { 28 }
+    let wrap_limit = if max_sig_cols - 4 > 20 { max_sig_cols - 4 } else { 20 }
+
+    let sig_lines = wrap_popup_lines(sh.label, wrap_limit, 5)
+    let doc_lines = if has_doc { wrap_popup_lines(sh.doc_summary.trim(), wrap_limit, 4) } else { List() }
+
+    var content_cols: i64 = 0
+    for si in 0..sig_lines.len() {
+        let w = str_display_width(sig_lines.get(si.as(usize)).as(String))
+        if w > content_cols {
+            content_cols = w
+        }
+    }
+    for di in 0..doc_lines.len() {
+        let w = str_display_width(doc_lines.get(di.as(usize)).as(String))
+        if w > content_cols {
+            content_cols = w
+        }
+    }
     let box_cols = if content_cols + 4 < 34 {
         if 34 <= max_sig_cols { 34 } else { max_sig_cols }
     } else if content_cols + 4 > max_sig_cols {
@@ -6107,7 +6177,9 @@ fn render_signature_help_popup(
         content_cols + 4
     }
     let box_w = box_cols.as(f64) * cell_w
-    let box_h = rows_needed.as(f64) * cell_h + (if has_doc { 12.0 } else { 8.0 })
+    let sig_h = sig_lines.len().as(f64) * cell_h
+    let doc_h = if not doc_lines.is_empty() { 6.0 + doc_lines.len().as(f64) * cell_h } else { 0.0 }
+    let box_h = sig_h + doc_h + 8.0
 
     let anchor_r = if sh.anchor_pos.row >= pane.top_row { sh.anchor_pos.row } else { pane.cursor.row }
     let anchor_line = buf.line_at(anchor_r)
@@ -6134,47 +6206,58 @@ fn render_signature_help_popup(
     cmds.push(DrawCmd.stroke_rect(box_x, box_y, box_w, box_h, theme.accent, 1.0, 5.0))
 
     let inner_cols = box_cols - 3
-    let shown_sig = clip_str(sh.label, inner_cols)
     let act_p_txt = if sh.active_param >= 0 and sh.active_param < sh.parameters.len() {
         sh.parameters.get(sh.active_param.as(usize)).as(String)
     } else {
         ""
     }
-    let (ps, pe) = find_active_param_span_in_sig(shown_sig, act_p_txt)
-    let sy = box_y + 4.0
     let sx0 = box_x + 8.0
-    if ps >= 0 and pe > ps and pe <= shown_sig.char_len() {
-        let pre_s = shown_sig.slice(0, ps)
-        let mid_s = shown_sig.slice(ps, pe)
-        let post_s = shown_sig.slice(pe, shown_sig.char_len())
-        let pre_w = str_display_width(pre_s).as(f64) * cell_w
-        let mid_w = str_display_width(mid_s).as(f64) * cell_w
-        cmds.push(DrawCmd.fill_rect(sx0 + pre_w - 2.0, sy, mid_w + 4.0, cell_h, theme.bg_selection, 3.0))
-        if pre_s != "" {
-            emit_popup_code_line(cmds, pre_s, buf.major_mode, sx0, sy, inner_cols, cell_w, font_fam, font_sz, theme)
+    var highlighted_active = false
+    for si in 0..sig_lines.len() {
+        let shown_sig = sig_lines.get(si.as(usize)).as(String)
+        let sy = box_y + 4.0 + si.as(f64) * cell_h
+        let (ps, pe) = if not highlighted_active {
+            find_active_param_span_in_sig(shown_sig, act_p_txt)
+        } else {
+            (-1, -1)
         }
-        cmds.push(DrawCmd.text_run(sx0 + pre_w, sy, mid_s, font_fam, font_sz, theme.accent, false, false, true))
-        if post_s != "" {
-            emit_popup_code_line(cmds, post_s, buf.major_mode, sx0 + pre_w + mid_w, sy, inner_cols, cell_w, font_fam, font_sz, theme)
+        if ps >= 0 and pe > ps and pe <= shown_sig.char_len() {
+            highlighted_active = true
+            let pre_s = shown_sig.slice(0, ps)
+            let mid_s = shown_sig.slice(ps, pe)
+            let post_s = shown_sig.slice(pe, shown_sig.char_len())
+            let pre_w = str_display_width(pre_s).as(f64) * cell_w
+            let mid_w = str_display_width(mid_s).as(f64) * cell_w
+            cmds.push(DrawCmd.fill_rect(sx0 + pre_w - 2.0, sy, mid_w + 4.0, cell_h, theme.bg_selection, 3.0))
+            if pre_s != "" {
+                emit_popup_code_line(cmds, pre_s, buf.major_mode, sx0, sy, inner_cols, cell_w, font_fam, font_sz, theme)
+            }
+            cmds.push(DrawCmd.text_run(sx0 + pre_w, sy, mid_s, font_fam, font_sz, theme.accent, false, false, true))
+            if post_s != "" {
+                emit_popup_code_line(cmds, post_s, buf.major_mode, sx0 + pre_w + mid_w, sy, inner_cols, cell_w, font_fam, font_sz, theme)
+            }
+        } else {
+            emit_popup_code_line(cmds, shown_sig, buf.major_mode, sx0, sy, inner_cols, cell_w, font_fam, font_sz, theme)
         }
-    } else {
-        emit_popup_code_line(cmds, shown_sig, buf.major_mode, sx0, sy, inner_cols, cell_w, font_fam, font_sz, theme)
     }
 
-    if has_doc {
-        let div_y = box_y + cell_h + 6.0
+    if not doc_lines.is_empty() {
+        let div_y = box_y + sig_h + 6.0
         cmds.push(DrawCmd.line(box_x + 6.0, div_y, box_x + box_w - 6.0, div_y, theme.border, 1.0))
-        cmds.push(DrawCmd.text_run(
-            sx0,
-            div_y + 2.0,
-            clip_str(sh.doc_summary.trim(), inner_cols),
-            font_fam,
-            font_sz,
-            theme.fg_muted,
-            false,
-            true,
-            false,
-        ))
+        for di in 0..doc_lines.len() {
+            let dline = doc_lines.get(di.as(usize)).as(String)
+            cmds.push(DrawCmd.text_run(
+                sx0,
+                div_y + 2.0 + di.as(f64) * cell_h,
+                dline,
+                font_fam,
+                font_sz,
+                theme.fg_muted,
+                false,
+                true,
+                false,
+            ))
+        }
     }
     cmds.push(DrawCmd.clip_pop)
 }

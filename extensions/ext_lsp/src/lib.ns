@@ -143,11 +143,13 @@ pub struct LspService {
     pub completion_req_meta: HashMap,
     pub completion_last_req: HashMap,
     pub completion_doc_map: HashMap,
+    pub completion_resolve_sent: HashMap,
     pub signature_cache: HashMap,
     pub signature_req_meta: HashMap,
     pub signature_last_req: HashMap,
     pub ws_sig_cache: HashMap,
     pub pending_cmp_refresh_buf_id: i64,
+    pub pending_cmp_doc_refresh: bool,
     pub pending_sig_refresh_buf_id: i64,
     pub locations_cache: HashMap,
     pub symbols_cache: HashMap,
@@ -1394,11 +1396,13 @@ impl LspService {
             completion_req_meta: HashMap.new(),
             completion_last_req: HashMap.new(),
             completion_doc_map: HashMap.new(),
+            completion_resolve_sent: HashMap.new(),
             signature_cache: HashMap.new(),
             signature_req_meta: HashMap.new(),
             signature_last_req: HashMap.new(),
             ws_sig_cache: HashMap.new(),
             pending_cmp_refresh_buf_id: -1,
+            pending_cmp_doc_refresh: false,
             pending_sig_refresh_buf_id: -1,
             locations_cache: HashMap.new(),
             symbols_cache: HashMap.new(),
@@ -2044,9 +2048,11 @@ impl LspService {
                                             items: items,
                                         }
                                         self.completion_cache.insert(meta.buf_id, entry)
+                                        self.completion_resolve_sent.clear()
                                         let cur_buf = world.active_buffer()
                                         if cur_buf.id == meta.buf_id and cur_buf.point.row == meta.row {
                                             self.pending_cmp_refresh_buf_id = meta.buf_id.raw()
+                                            self.pending_cmp_doc_refresh = true
                                         }
                                     }
                                 } else {
@@ -2061,6 +2067,23 @@ impl LspService {
                                         items: items,
                                     }
                                     self.completion_cache.insert(cur_buf.id, entry)
+                                    self.completion_resolve_sent.clear()
+                                    self.pending_cmp_doc_refresh = true
+                                }
+                            },
+                            LspWireEvent.completion_resolved(_req_id, rlbl, rkind, rdet, rdoc) => {
+                                if rlbl != "" and rdoc != "" {
+                                    let rkey = rlbl ++ "\t" ++ (if rkind != "" { rkind } else { "LSP" })
+                                    if self.completion_doc_map.len() > 256 {
+                                        self.completion_doc_map.clear()
+                                    }
+                                    self.completion_doc_map.insert(rkey, rdoc)
+                                    self.completion_doc_map.insert(rlbl ++ "\tLSP", rdoc)
+                                    self.pending_cmp_doc_refresh = true
+                                } else if rlbl != "" and rdet != "" {
+                                    let rkey = rlbl ++ "\t" ++ (if rkind != "" { rkind } else { "LSP" })
+                                    self.completion_doc_map.insert(rkey, "```" ++ "\n" ++ rdet ++ "\n```")
+                                    self.pending_cmp_doc_refresh = true
                                 }
                             },
                             LspWireEvent.signature_help(req_id, slbl, sdoc, sparams, sact) => {
@@ -2632,6 +2655,25 @@ private fn try_register_cmp_source(kernel: SystemKernel, svc: LspService) {
                     }
                     return (title, lines)
                 }
+            } else if lsvc.has_live_external_client(buf.id) {
+                let rkey = buf.id.raw().to_string() ++ "\t" ++ item.label ++ "\t" ++ item.kind
+                if not lsvc.completion_resolve_sent.contains_key(rkey) {
+                    lsvc.completion_resolve_sent.insert(rkey, true)
+                    let att_opt = lsvc.buf_attachments.get(buf.id)
+                    if att_opt != null {
+                        let att = att_opt.as(BufferLspAttachment)
+                        if att.live_rpc and att.client_id > 0 {
+                            let _ = lsp_request(
+                                att.client_id,
+                                "completionResolve",
+                                buf.file_path,
+                                0,
+                                0,
+                                extra = item.label ++ "\t" ++ item.kind,
+                            ) ! { _ => 0 }
+                        }
+                    }
+                }
             }
             -- Workspace symbol definition lookup (`accel_find_symbol_defs` cached in `ws_sig_cache`, offline fallback only)
             if lang == "nessa"
@@ -2716,7 +2758,8 @@ private fn try_register_cmp_source(kernel: SystemKernel, svc: LspService) {
                 if sver == buf.edit_version and (srow == row or (row >= srow and row - srow <= 4)) {
                     let eff_p = if sact >= 0 { sact } else { active_param }
                     let doc_first = if sdoc != "" {
-                        sdoc.replace("\r\n", "\n").split("\n").get(0).as(String).trim()
+                        let d = sdoc.replace("\r\n", "\n").trim()
+                        if d.char_len() > 320 { d.slice(0, 320) ++ "…" } else { d }
                     } else {
                         ""
                     }
@@ -2738,7 +2781,8 @@ private fn try_register_cmp_source(kernel: SystemKernel, svc: LspService) {
                         }
                         let params = split_signature_params(sig_lbl)
                         let doc_first = if ci.documentation != "" {
-                            ci.documentation.replace("\r\n", "\n").split("\n").get(0).as(String).trim()
+                            let d = ci.documentation.replace("\r\n", "\n").trim()
+                            if d.char_len() > 320 { d.slice(0, 320) ++ "…" } else { d }
                         } else {
                             ""
                         }
@@ -3400,10 +3444,23 @@ pub fn register_lsp_extension(kernel: SystemKernel) -> !String Unit {
                         if (not w.in_key_burst) and w.active_buffer().id.raw() == rbuf_id {
                             let cmp_opt = kern.service(SERVICE_CMP)
                             if cmp_opt != null {
+                                cmp_opt.as(CmpService).clear_doc_cache()
                                 let updated = cmp_opt.as(CmpService).refresh_from_lsp(kern) ! { _ => false }
                                 if updated {
                                     w.lsp_tick_dirty = true
                                 }
+                            }
+                        }
+                    }
+                    if svc.pending_cmp_doc_refresh {
+                        svc.pending_cmp_doc_refresh = false
+                        if not w.in_key_burst {
+                            let cmp_opt = kern.service(SERVICE_CMP)
+                            if cmp_opt != null {
+                                let cs = cmp_opt.as(CmpService)
+                                cs.clear_doc_cache()
+                                cs.sync_selected_overlays(w)
+                                w.lsp_tick_dirty = true
                             }
                         }
                     }

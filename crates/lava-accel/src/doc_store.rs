@@ -977,6 +977,7 @@ pub fn doc_full_text(doc_id: i64, crlf: bool) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 pub fn doc_snapshot_take(doc_id: i64) -> i64 {
+    const MAX_SNAPSHOTS_PER_DOC: usize = 256;
     with_store(|store| {
         let Some(doc) = store.docs.get(&doc_id) else {
             return 0;
@@ -989,6 +990,20 @@ pub fn doc_snapshot_take(doc_id: i64) -> i64 {
         let id = store.next_snap_id;
         store.next_snap_id += 1;
         store.snapshots.insert(id, snap);
+
+        let mut owned_ids: Vec<i64> = store
+            .snapshots
+            .iter()
+            .filter_map(|(&sid, s)| (s.owner_doc_id == doc_id).then_some(sid))
+            .collect();
+        if owned_ids.len() > MAX_SNAPSHOTS_PER_DOC {
+            owned_ids.sort_unstable();
+            // Keep the initial snapshot (owned_ids[0]) and the most recent (MAX - 1) snapshots.
+            let drop_count = owned_ids.len() - MAX_SNAPSHOTS_PER_DOC;
+            for &victim in owned_ids.iter().skip(1).take(drop_count) {
+                store.snapshots.remove(&victim);
+            }
+        }
         id
     })
 }

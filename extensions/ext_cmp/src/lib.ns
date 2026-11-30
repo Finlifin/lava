@@ -1656,24 +1656,28 @@ pub fn collect_candidates(
         return raw_entries
     }
     let lim = if limit > 0 { limit } else { 19 }
-    let hits = accel_fuzzy_rank(prefix, labels, limit = lim)
+    let rank_lim = if lim * 4 > 64 { lim * 4 } else { 64 }
+    let hits = accel_fuzzy_rank(prefix, labels, limit = rank_lim)
     if hits.is_empty() {
         return List()
     }
 
     var cross_sym_by_name: ?Map = null
     let kw_detail = "Keyword (" ++ buf.major_mode ++ ")"
-    let ranked = List()
+    let tier_custom = List()
+    let tier_snippet = List()
+    let tier_sym = List()
+    let tier_word = List()
     for i in 0..hits.len() {
         let h = hits.get(i.as(usize)).as(FuzzyHit)
         let idx_u = h.index.as(usize)
         let entry_any = raw_entries.get(idx_u)
         let lbl = labels.get(idx_u).as(String)
         if entry_any matches _: CompletionItem {
-            ranked.push(entry_any.as(CompletionItem))
+            tier_custom.push(entry_any.as(CompletionItem))
         } else if entry_any matches _: SnippetSpec {
             let s = entry_any.as(SnippetSpec)
-            ranked.push(CompletionItem {
+            tier_snippet.push(CompletionItem {
                 label: s.trigger,
                 insert_text: s.body,
                 kind: "Snippet",
@@ -1682,7 +1686,7 @@ pub fn collect_candidates(
         } else if entry_any matches _: BufSymMeta {
             let smeta = entry_any.as(BufSymMeta)
             ensure_buf_sym_details(buf, smeta)
-            ranked.push(CompletionItem {
+            tier_sym.push(CompletionItem {
                 label: smeta.name,
                 insert_text: smeta.name,
                 kind: smeta.kind,
@@ -1691,7 +1695,7 @@ pub fn collect_candidates(
         } else {
             let tag = entry_any.as(i64)
             if tag == 2 {
-                ranked.push(CompletionItem {
+                tier_word.push(CompletionItem {
                     label: lbl,
                     insert_text: lbl,
                     kind: "Keyword",
@@ -1728,14 +1732,14 @@ pub fn collect_candidates(
                 if cross_sym_opt != null {
                     let (src_buf, cmeta) = cross_sym_opt.as((Buffer, BufSymMeta))
                     ensure_buf_sym_details(src_buf, cmeta)
-                    ranked.push(CompletionItem {
+                    tier_sym.push(CompletionItem {
                         label: lbl,
                         insert_text: lbl,
                         kind: cmeta.kind,
                         detail: if cmeta.sig != "" { cmeta.sig } else { src_buf.name },
                     })
                 } else {
-                    ranked.push(CompletionItem {
+                    tier_word.push(CompletionItem {
                         label: lbl,
                         insert_text: lbl,
                         kind: "Identifier",
@@ -1743,6 +1747,17 @@ pub fn collect_candidates(
                     })
                 }
             }
+        }
+    }
+    let ranked = List()
+    let tiers = [tier_custom, tier_snippet, tier_sym, tier_word]
+    for ti in 0..tiers.len() {
+        let tlist = tiers.get(ti.as(usize)).as(List)
+        for j in 0..tlist.len() {
+            if ranked.len() >= lim {
+                return ranked
+            }
+            ranked.push(tlist.get(j.as(usize)))
         }
     }
     ranked
@@ -1877,6 +1892,10 @@ impl CmpService {
         self.sig_providers.push(entry)
     }
 
+    pub fn clear_doc_cache(self) {
+        self.doc_cache.clear()
+    }
+
     pub fn resolve_item_doc(self, world: EditorWorld, buf: Buffer, item: CompletionItem) -> (String, List) {
         let ckey = item.label ++ "\t" ++ item.kind ++ "\t" ++ item.detail
         let cached_opt = self.doc_cache.get(ckey)
@@ -1898,12 +1917,7 @@ impl CmpService {
                 }
             }
         }
-        let fallback = build_builtin_item_doc(world, buf, item)
-        if self.doc_cache.len() > 64 {
-            self.doc_cache.clear()
-        }
-        self.doc_cache.insert(ckey, fallback)
-        fallback
+        build_builtin_item_doc(world, buf, item)
     }
 
     pub fn sync_selected_overlays(self, world: EditorWorld) {
@@ -2145,7 +2159,8 @@ impl CmpService {
                     eff_idx = call_params.len() - 1
                 }
                 let doc_first = if meta.doc != "" {
-                    meta.doc.split("\n").get(0).as(String).trim()
+                    let d = meta.doc.replace("\r\n", "\n").trim()
+                    if d.char_len() > 320 { d.slice(0, 320) ++ "…" } else { d }
                 } else {
                     ""
                 }

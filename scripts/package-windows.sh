@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Package Lava for Windows 10 1709+ (`x86_64-pc-windows-gnullvm`), bundling:
 #   - `lava.exe` (Native Win32 + GDI DIB + smooth scroll & cursor physics)
+#   - `lava-gui.exe`, native Windows shortcut creator & logo assets
 #   - `bin/rg.exe` & `bin/fd.exe` (Win10 1709 self-contained search & file finder tools)
 #   - `fonts/*.ttf` (Fira Code + FiraCode Nerd Font Mono + Symbols Nerd Font Mono)
 #   - `packages/*` & `extensions/*` (excluding `ext_toggleterm` and `ext_treesitter`)
@@ -17,11 +18,11 @@ if [[ "$profile_flag" == "--dev" || "$profile_flag" == "dev" ]]; then
     profile_dir="debug"
 fi
 
-echo "[lava/windows] Building lava.exe, rg.exe, and fd.exe ($profile_dir) for x86_64-pc-windows-gnullvm..."
+echo "[lava/windows] Building lava.exe, lava-gui.exe, rg.exe, and fd.exe ($profile_dir) for x86_64-pc-windows-gnullvm..."
 bash scripts/cargo-win.sh build -p lava -p lava-tools ${profile_flag:+$profile_flag}
 
 win_bin_dir="$repo_root/target/x86_64-pc-windows-gnullvm/$profile_dir"
-for exe in lava.exe rg.exe fd.exe; do
+for exe in lava.exe lava-gui.exe rg.exe fd.exe; do
     if [[ ! -f "$win_bin_dir/$exe" ]]; then
         echo "error: expected Windows binary not found: $win_bin_dir/$exe" >&2
         exit 1
@@ -33,6 +34,25 @@ rm -rf -- "$dist_dir"
 mkdir -p -- "$dist_dir/bin" "$dist_dir/fonts" "$dist_dir/packages" "$dist_dir/extensions" "$dist_dir/examples"
 
 cp -f -- "$win_bin_dir/lava.exe" "$dist_dir/lava.exe"
+cp -f -- "$win_bin_dir/lava-gui.exe" "$dist_dir/lava-gui.exe"
+cp -f -- "$repo_root/assets/lava.svg" "$dist_dir/lava.svg"
+cp -f -- "$repo_root/assets/lava.ico" "$dist_dir/lava.ico"
+cp -f -- "$win_bin_dir/lava-gui.exe" "$dist_dir/Create-Lava-Shortcut.exe"
+cat > "$dist_dir/README.txt" <<'TXT'
+Lava for Windows
+
+Extract the entire ZIP, then double-click lava-gui.exe to launch without a console.
+To create Lava.lnk with the Lava icon, double-click Create-Lava-Shortcut.exe once.
+Windows creates the shortcut using your actual extraction directory.
+You can copy the generated Lava.lnk to the desktop.
+After moving the application folder, run Create-Lava-Shortcut.exe again and
+replace any old desktop shortcut with the newly generated Lava.lnk.
+If Windows asks which app should open .lnk files, launch lava-gui.exe directly;
+the Windows shortcut file association needs repair on that computer.
+Use lava.exe from a terminal for commands such as check and --help.
+The small launcher starts lava.exe with CREATE_NO_WINDOW. No script host is needed.
+Launch logs: %LOCALAPPDATA%\Lava\logs\launch-<process-id>.log
+TXT
 cp -f -- "$win_bin_dir/rg.exe" "$dist_dir/bin/rg.exe"
 cp -f -- "$win_bin_dir/fd.exe" "$dist_dir/bin/fd.exe"
 
@@ -111,4 +131,11 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslev
             rel = os.path.relpath(full, base_dir).replace(os.sep, "/")
             zf.write(full, rel)
 print(f"[lava/windows] Packaged: {out_zip} ({os.path.getsize(out_zip) // 1024} KiB)")
+# A small overlay for machines where lava.exe already works. Do not replace the editor.
+launcher_zip = os.path.join(base_dir, "lava-windows-launcher-fix.zip")
+with zipfile.ZipFile(launcher_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for name in ("lava-gui.exe", "Create-Lava-Shortcut.exe", "lava.ico"):
+        zf.write(os.path.join(root_path, name), name)
+    zf.write(os.path.join(root_path, "README.txt"), "README-launcher.txt")
+print(f"[lava/windows] Launcher overlay: {launcher_zip} ({os.path.getsize(launcher_zip) // 1024} KiB)")
 PY

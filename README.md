@@ -1,5 +1,7 @@
 # Lava — 基于单 Nessa 虚拟机的可编程现代编程环境 *lava-readme* *lava-overview*
 
+<img src="assets/lava.svg" alt="Lava logo" width="96" height="96">
+
 **Lava** 是一个运行在 **单一共享 Nessa 虚拟机（Single Nessa VM）** 之上的现代可编程图形化编程环境与混合模态编辑器。它以极薄的 **Rust + GTK4 + PangoCairo** 扁平宿主底座提供原生 Linux 窗口渲染、无锁双缓冲帧交换（`FrameSlot`）、POSIX 伪终端（PTY）与多核并行加速算子，而将整个应用层——包括文档缓冲区、分叉撤销树、分屏与标签页窗口管理器、2D 场景合成器、Evil-Vim 模态状态机、Emacs 无模态/前缀键体系、Vertico/Orderless/Marginalia/Consult 交互式 Minibuffer、Dirvish/Ranger 三栏文件管理器、VT100/TrueColor 终端管理器以及全局自省文档系统——**100% 交由一等公民 Nessa Extension 构建与编排**。
 
 在 Lava 中，没有割裂的“硬编码编辑器内核 vs 受限外部脚本插件”二元边界：所有内置子系统与用户的 `~/.config/lava/init.ns` 脚本运行在同一个进程内 Nessa VM 中，共享同一套 `TypePool`、垃圾回收堆、`SystemKernel` 服务注册表与多提示符定界延续（Multi-Prompt Delimited Continuation）调度器。
@@ -36,6 +38,15 @@ cargo build --release
 编译产物位于 `./target/release/lava`。首次启动或执行 `lava check` 时，`lava-vm` 会将所有核心包、40 个内置 Extension 以及用户 `init.ns` 编译为单一归档字节码，并基于 **128-bit 内容哈希 + 工具链版本指纹**原子写入 `.nsbc` 字节码缓存目录（默认 `target/lava-nsbc-cache/<hash>.nsbc`，可通过环境变量 `LAVA_NSBC_CACHE_DIR` 自定义或设为 `0`/`off` 禁用）。此后再次启动任意文件或注入按键序列时，Lava 直接从 `.nsbc` 缓存零重编译瞬时冷启动，并通过 `sys_boot_config` 宿主调用动态注入命令行参数！
 
 ### 常用命令行启动方式 *cli-usage-overview*
+
+Windows 便携包：运行 `bash scripts/package-windows.sh` 生成 ZIP。完整解压后双击
+`lava-gui.exe` 启动图形界面，不会额外弹出控制台窗口。
+双击一次 `Create-Lava-Shortcut.exe`，通过原生 Windows Shell 接口在当前目录生成带图标的
+`Lava.lnk`，可将其复制到桌面。移动程序目录后请重新生成并替换桌面快捷方式。
+若 Windows 对 `.lnk` 弹出“选择打开方式”，请直接运行 `lava-gui.exe`，并检查系统快捷方式文件关联。
+`lava-gui.exe` 是小型启动器，以 `CREATE_NO_WINDOW` 启动同目录的 `lava.exe`，不依赖脚本宿主。
+启动日志保存在 `%LOCALAPPDATA%\Lava\logs\launch-<进程号>.log`。
+终端命令继续使用 `lava.exe`。Logo 源文件位于 `assets/lava.svg`。
 
 ```bash
 # 启动 GTK4 图形界面并打开文件

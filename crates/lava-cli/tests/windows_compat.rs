@@ -242,6 +242,101 @@ fn sibling_tool_exe(name: &str) -> PathBuf {
 }
 
 #[test]
+fn desktop_entry_uses_gui_subsystem_and_cli_keeps_console() {
+    for (path, expected) in [
+        (env!("CARGO_BIN_EXE_lava-gui"), 2), // IMAGE_SUBSYSTEM_WINDOWS_GUI
+        (env!("CARGO_BIN_EXE_lava"), 3),     // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    ] {
+        let bytes = fs::read(path).expect("read executable");
+        let pe_off = read_u32_le(&bytes, 0x3C) as usize;
+        assert_eq!(read_u16_le(&bytes, pe_off + 24 + 68), expected, "{path}");
+        assert_win10_1709_pe_compliance(path, Path::new(path));
+    }
+}
+
+// Run only as the launcher's child: the nonzero exit verifies status propagation.
+#[test]
+#[ignore]
+fn desktop_launcher_child_probe() {
+    assert_eq!(env::var("LAVA_LAUNCHER_PROBE").as_deref(), Ok("1"));
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    assert!(
+        unsafe { GetConsoleWindow() }.is_null(),
+        "child acquired a console"
+    );
+    assert_eq!(
+        env::current_dir().unwrap(),
+        PathBuf::from(env::var_os("LAVA_PROBE_CWD").unwrap())
+    );
+    assert!(env::args().any(|a| a == "quoted \"file\" 中文 path"));
+    println!("launcher stdout probe");
+    eprintln!("launcher stderr probe");
+    std::process::exit(37);
+}
+
+#[test]
+fn desktop_launcher_forwards_arguments_without_console_and_creates_native_shortcut() {
+    use std::os::windows::ffi::OsStrExt;
+    let temp = env::temp_dir().join(format!("lava launcher 中文 {}", std::process::id()));
+    fs::create_dir_all(temp.join("working directory")).unwrap();
+    let gui = temp.join("lava-gui.exe");
+    fs::copy(env!("CARGO_BIN_EXE_lava-gui"), &gui).unwrap();
+    fs::copy(env::current_exe().unwrap(), temp.join("lava.exe")).unwrap();
+    fs::copy(
+        workspace_root().join("assets/lava.ico"),
+        temp.join("lava.ico"),
+    )
+    .unwrap();
+    let cwd = temp.join("working directory");
+    let output = Command::new(&gui)
+        .args([
+            "--exact",
+            "desktop_launcher_child_probe",
+            "--ignored",
+            "--nocapture",
+            "--skip",
+            "quoted \"file\" 中文 path",
+        ])
+        .current_dir(&cwd)
+        .env("LOCALAPPDATA", &temp)
+        .env("LAVA_LAUNCHER_PROBE", "1")
+        .env("LAVA_PROBE_CWD", &cwd)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(37));
+    let logs = fs::read_dir(temp.join("Lava/logs"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(logs.contains("launcher stdout probe"), "{logs}");
+    assert!(logs.contains("launcher stderr probe"), "{logs}");
+
+    let creator = temp.join("Create-Lava-Shortcut.exe");
+    fs::copy(&gui, &creator).unwrap();
+    assert!(Command::new(&creator).status().unwrap().success());
+    let link = fs::read(temp.join("Lava.lnk")).unwrap();
+    assert_eq!(read_u32_le(&link, 0), 0x4c);
+    // The target may be encoded as an ID list rather than a full Unicode string.
+    // Working directory and icon are Unicode StringData and must preserve Chinese.
+    assert_ne!(read_u32_le(&link, 20) & 1, 0, "missing target ID list");
+    for path in [&temp, &temp.join("lava.ico")] {
+        let encoded: Vec<u8> = path
+            .as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(
+            link.windows(encoded.len()).any(|w| w == encoded),
+            "missing Unicode path {path:?}"
+        );
+    }
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
 fn pe64_headers_and_imports_strictly_comply_with_windows_10_1709() {
     let lava = lava_exe();
     assert_win10_1709_pe_compliance("lava.exe", &lava);
@@ -415,7 +510,7 @@ fn windows_10_1709_wine_e2e_extensions_check_headless_edit_png_and_bundled_rg_fd
     // 4. Headless edit + save on Windows path with spaces + Win32 GDI + Nerd Font PNG export!
     let png_path = temp_dir.join("win1709_frame.png");
     let win_state = temp_dir.join("win_state.txt");
-    let run_out = Command::new(lava_exe())
+    let run_out = Command::new(env!("CARGO_BIN_EXE_lava-gui"))
         .arg("--no-init")
         .arg("--workspace")
         .arg(&ws)
@@ -427,6 +522,7 @@ fn windows_10_1709_wine_e2e_extensions_check_headless_edit_png_and_bundled_rg_fd
         .arg(&edit_file)
         .env("LAVA_NSBC_CACHE_DIR", &cache_dir)
         .env("LAVA_WINDOW_STATE_FILE", &win_state)
+        .env("LOCALAPPDATA", &temp_dir)
         .output()
         .expect("run headless lava.exe edit + PNG");
     assert!(

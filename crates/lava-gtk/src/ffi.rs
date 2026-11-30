@@ -54,6 +54,20 @@ pub(crate) struct PangoRectangle {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct GdkRectangle {
+    pub(crate) x: c_int,
+    pub(crate) y: c_int,
+    pub(crate) width: c_int,
+    pub(crate) height: c_int,
+}
+
+#[repr(C)]
+pub(crate) struct GtkIMContext {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 pub(crate) struct GMainContext {
     _private: [u8; 0],
 }
@@ -629,6 +643,21 @@ unsafe extern "C" {
     pub(crate) fn gsk_render_node_unref(node: *mut GskRenderNode);
 
     pub(crate) fn gtk_event_controller_key_new() -> *mut GtkEventController;
+    pub(crate) fn gtk_event_controller_key_set_im_context(
+        controller: *mut GtkEventController,
+        im_context: *mut GtkIMContext,
+    );
+    pub(crate) fn gtk_im_multicontext_new() -> *mut GtkIMContext;
+    pub(crate) fn gtk_im_context_set_client_widget(
+        context: *mut GtkIMContext,
+        widget: *mut GtkWidget,
+    );
+    pub(crate) fn gtk_im_context_focus_in(context: *mut GtkIMContext);
+    pub(crate) fn gtk_im_context_focus_out(context: *mut GtkIMContext);
+    pub(crate) fn gtk_im_context_set_cursor_location(
+        context: *mut GtkIMContext,
+        area: *const GdkRectangle,
+    );
     pub(crate) fn gtk_gesture_click_new() -> *mut GtkGesture;
     pub(crate) fn gtk_gesture_single_set_button(gesture: *mut GtkGestureSingle, button: c_uint);
     pub(crate) fn gtk_gesture_single_get_current_button(gesture: *mut GtkGestureSingle) -> c_uint;

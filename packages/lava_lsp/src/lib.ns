@@ -81,6 +81,13 @@ pub enum LspWireEvent {
     pub locations(req_id: i64, kind: String, items: List),
     pub symbols(req_id: i64, items: List),
     pub completions(req_id: i64, items: List),
+    pub completion_resolved(
+        req_id: i64,
+        label: String,
+        kind: String,
+        detail: String,
+        documentation: String,
+    ),
     pub signature_help(
         req_id: i64,
         label: String,
@@ -355,6 +362,15 @@ pub fn lsp_poll_events(session_id: i64) -> !String List {
                     })
                 }
                 out.push(LspWireEvent.completions(req_id, cmps))
+            },
+            tag == "completion_resolved" => {
+                out.push(LspWireEvent.completion_resolved(
+                    rec.get(1).as(i64),
+                    rec.get(2).as(String),
+                    rec.get(3).as(String),
+                    rec.get(4).as(String),
+                    rec.get(5).as(String),
+                ))
             },
             tag == "signature_help" => {
                 let req_id = rec.get(1).as(i64)

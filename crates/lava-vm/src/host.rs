@@ -3247,6 +3247,20 @@ fn handle_lsp_poll_events(lsps: &LspManager, args: &[NativeValue]) -> HostCallOu
                     NativeValue::List(cmps),
                 ])
             }
+            LspEvent::CompletionResolved {
+                req_id,
+                label,
+                kind,
+                detail,
+                documentation,
+            } => NativeValue::List(vec![
+                NativeValue::Str("completion_resolved".to_string()),
+                NativeValue::I64(req_id),
+                NativeValue::Str(label),
+                NativeValue::Str(kind),
+                NativeValue::Str(detail),
+                NativeValue::Str(documentation),
+            ]),
             LspEvent::SignatureHelp {
                 req_id,
                 label,

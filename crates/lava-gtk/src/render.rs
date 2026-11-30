@@ -72,8 +72,8 @@ thread_local! {
         RefCell::new(ThreadRowRasterCache::new());
 }
 
-const MAX_ROW_CACHE_ENTRIES: usize = 2_048;
-const MAX_ROW_CACHE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_ROW_CACHE_ENTRIES: usize = 768;
+const MAX_ROW_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_CACHED_ROW_TEXT_BYTES: usize = 1_024;
 const MAX_CACHED_STRIP_WIDTH_PX: c_int = 4_096;
 
